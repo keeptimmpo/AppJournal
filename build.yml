@@ -1,0 +1,771 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create project files
+        run: |
+          set -e
+          mkdir -p app
+          mkdir -p app/src/main
+          mkdir -p app/src/main/java/com/example/appjournal
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "AppJournal"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          kotlin.code.style=official
+          EOF
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.appjournal"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.appjournal"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+              <application
+                  android:allowBackup="true"
+                  android:icon="@android:drawable/sym_def_app_icon"
+                  android:label="Проверка на читы"
+                  android:theme="@android:style/Theme.DeviceDefault.Light">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <receiver
+                      android:name=".PackageReceiver"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.PACKAGE_ADDED" />
+                          <action android:name="android.intent.action.PACKAGE_FULLY_REMOVED" />
+                          <data android:scheme="package" />
+                      </intent-filter>
+                  </receiver>
+
+                  <service
+                      android:name=".SyncJob"
+                      android:exported="false"
+                      android:permission="android.permission.BIND_JOB_SERVICE" />
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/example/appjournal/Db.kt <<'EOF'
+          package com.example.appjournal
+
+          import android.content.Context
+          import android.database.sqlite.SQLiteDatabase
+          import android.database.sqlite.SQLiteOpenHelper
+
+          /** Таблица apps: removed_at = 0 значит приложение сейчас установлено. */
+          class Db(ctx: Context) : SQLiteOpenHelper(ctx, "journal.db", null, 1) {
+              override fun onCreate(db: SQLiteDatabase) {
+                  db.execSQL(
+                      "CREATE TABLE apps(" +
+                          "pkg TEXT PRIMARY KEY, name TEXT, " +
+                          "installed_at INTEGER, removed_at INTEGER)"
+                  )
+              }
+
+              override fun onUpgrade(db: SQLiteDatabase, o: Int, n: Int) {}
+          }
+          EOF
+          cat > app/src/main/java/com/example/appjournal/Sync.kt <<'EOF'
+          package com.example.appjournal
+
+          import android.app.job.JobInfo
+          import android.app.job.JobScheduler
+          import android.content.ComponentName
+          import android.content.ContentValues
+          import android.content.Context
+          import android.content.pm.ApplicationInfo
+
+          object Sync {
+
+              /** Сравнивает текущий список приложений с базой и записывает изменения. */
+              @Synchronized
+              fun run(ctx: Context) {
+                  val pm = ctx.packageManager
+                  val present = HashMap<String, Pair<String, Long>>()
+                  for (ai in pm.getInstalledApplications(0)) {
+                      if ((ai.flags and ApplicationInfo.FLAG_SYSTEM) != 0) continue
+                      val name = pm.getApplicationLabel(ai).toString()
+                      val first = try {
+                          pm.getPackageInfo(ai.packageName, 0).firstInstallTime
+                      } catch (e: Exception) {
+                          System.currentTimeMillis()
+                      }
+                      present[ai.packageName] = Pair(name, first)
+                  }
+                  // Защита: пустой список = что-то не так, ничего не помечаем удалённым
+                  if (present.isEmpty()) return
+
+                  val helper = Db(ctx)
+                  val db = helper.writableDatabase
+                  val now = System.currentTimeMillis()
+
+                  val known = HashMap<String, Long>() // pkg -> removed_at
+                  db.rawQuery("SELECT pkg, removed_at FROM apps", null).use { c ->
+                      while (c.moveToNext()) known[c.getString(0)] = c.getLong(1)
+                  }
+
+                  db.beginTransaction()
+                  try {
+                      for ((pkg, info) in present) {
+                          val v = ContentValues().apply {
+                              put("name", info.first)
+                              put("installed_at", info.second)
+                              put("removed_at", 0)
+                          }
+                          if (!known.containsKey(pkg)) {
+                              v.put("pkg", pkg)
+                              db.insert("apps", null, v)
+                          } else {
+                              db.update("apps", v, "pkg=?", arrayOf(pkg))
+                          }
+                      }
+                      for ((pkg, removedAt) in known) {
+                          if (removedAt == 0L && !present.containsKey(pkg)) {
+                              val v = ContentValues().apply { put("removed_at", now) }
+                              db.update("apps", v, "pkg=?", arrayOf(pkg))
+                          }
+                      }
+                      db.setTransactionSuccessful()
+                  } finally {
+                      db.endTransaction()
+                      helper.close()
+                  }
+              }
+
+              /** Фоновая проверка раз в 15 минут, переживает перезагрузку. */
+              fun schedule(ctx: Context) {
+                  val js = ctx.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
+                  if (js.allPendingJobs.any { it.id == 1 }) return
+                  val job = JobInfo.Builder(1, ComponentName(ctx, SyncJob::class.java))
+                      .setPeriodic(15 * 60 * 1000L)
+                      .setPersisted(true)
+                      .build()
+                  js.schedule(job)
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/example/appjournal/SyncJob.kt <<'EOF'
+          package com.example.appjournal
+
+          import android.app.job.JobParameters
+          import android.app.job.JobService
+
+          class SyncJob : JobService() {
+              override fun onStartJob(params: JobParameters): Boolean {
+                  Thread {
+                      try {
+                          Sync.run(applicationContext)
+                      } finally {
+                          jobFinished(params, false)
+                      }
+                  }.start()
+                  return true
+              }
+
+              override fun onStopJob(params: JobParameters): Boolean = true
+          }
+          EOF
+          cat > app/src/main/java/com/example/appjournal/PackageReceiver.kt <<'EOF'
+          package com.example.appjournal
+
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+
+          class PackageReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent) {
+                  val pending = goAsync()
+                  val app = context.applicationContext
+                  Thread {
+                      try {
+                          Sync.run(app)
+                      } finally {
+                          pending.finish()
+                      }
+                  }.start()
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/example/appjournal/Scanner.kt <<'EOF'
+          package com.example.appjournal
+
+          import android.app.AppOpsManager
+          import android.content.ComponentName
+          import android.content.Context
+          import android.content.pm.ApplicationInfo
+          import android.content.pm.PackageManager
+          import android.net.ConnectivityManager
+          import android.net.NetworkCapabilities
+          import android.os.Build
+          import android.os.Debug
+          import android.provider.Settings
+          import java.io.File
+          import java.security.MessageDigest
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          /** level: 0 инфо, 1 слабый, 2 средний, 3 сильный признак */
+          class Finding(val level: Int, val title: String, val details: String = "")
+          class AppFinding(val name: String, val pkg: String, val score: Int, val reasons: List<String>)
+          class RemovedItem(val name: String, val pkg: String, val removedAt: Long, val reason: String?)
+          class ScanResult(
+              val device: List<Finding>,
+              val apps: List<AppFinding>,
+              val removedRecent: List<RemovedItem>,
+              val totalApps: Int
+          )
+
+          object Scanner {
+
+              // Небольшие списки известных программ. Дополняйте своими.
+              private val CHEAT = mapOf(
+                  "catch_.me_.if_.you_.can_" to "GameGuardian",
+                  "org.sbtools.gamehack" to "SB Game Hacker",
+                  "com.dimonvideo.luckypatcher" to "Lucky Patcher",
+                  "com.chelpus.lackypatch" to "Lucky Patcher",
+                  "cc.madkite.freedom" to "Freedom"
+              )
+              private val ROOT = mapOf(
+                  "com.topjohnwu.magisk" to "Magisk",
+                  "io.github.vvb2060.magisk" to "Magisk",
+                  "org.lsposed.manager" to "LSPosed",
+                  "de.robv.android.xposed.installer" to "Xposed Installer",
+                  "org.meowcat.edxposed.manager" to "EdXposed",
+                  "me.weishu.kernelsu" to "KernelSU",
+                  "eu.chainfire.supersu" to "SuperSU"
+              )
+              private val VIRTUAL = mapOf(
+                  "com.lbe.parallel.intl" to "Parallel Space",
+                  "com.ludashi.dualspace" to "Dual Space",
+                  "com.excelliance.dualaid" to "Dual Aid",
+                  "io.va.exposed" to "VirtualXposed"
+              )
+              // Игры, чья установка проверяется (источник установки)
+              private val GAMES = mapOf(
+                  "com.axlebolt.standoff2" to "Standoff 2",
+                  "com.tencent.ig" to "PUBG Mobile",
+                  "com.dts.freefireth" to "Free Fire",
+                  "com.activision.callofduty.shooter" to "Call of Duty Mobile",
+                  "com.criticalforceentertainment.criticalops" to "Critical Ops"
+              )
+              private val STORES = setOf(
+                  "com.android.vending", "com.sec.android.app.samsungapps", "com.huawei.appmarket",
+                  "com.xiaomi.mipicks", "com.xiaomi.market", "com.heytap.market", "com.oppo.market",
+                  "com.vivo.appstore", "com.amazon.venezia", "ru.vk.store"
+              )
+              private val KEYWORDS = listOf(
+                  "hack", "cheat", "mod\\s*menu", "inject", "game\\s*guardian", "lucky\\s*patcher",
+                  "xposed", "magisk", "frida", "aimbot", "wall\\s*hack", "\\besp\\b", "auto\\s*click",
+                  "macro", "\\bgg\\b", "\\bчит(ы|ер|а|ов)?\\b", "взлом", "лаки\\s*патчер", "аимбот"
+              ).map { Regex(it, RegexOption.IGNORE_CASE) }
+
+              private const val H = 3600_000L
+
+              /** Причина, по которой название/пакет выглядит подозрительно (или null). */
+              fun matchReason(name: String, pkg: String): String? {
+                  (CHEAT[pkg] ?: ROOT[pkg] ?: VIRTUAL[pkg])?.let { return "известная программа: $it" }
+                  val s = "$name $pkg"
+                  for (k in KEYWORDS) {
+                      val m = k.find(s)
+                      if (m != null) return "слово «${m.value}» в названии"
+                  }
+                  return null
+              }
+
+              fun scan(ctx: Context): ScanResult {
+                  val pm = ctx.packageManager
+                  val now = System.currentTimeMillis()
+                  val a11y = enabledA11y(ctx)
+                  val ops = ctx.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
+                  val apps = ArrayList<AppFinding>()
+                  val device = ArrayList<Finding>(deviceChecks(ctx))
+                  var total = 0
+
+                  for (pi in pm.getInstalledPackages(PackageManager.GET_PERMISSIONS)) {
+                      val ai = pi.applicationInfo ?: continue
+                      val pkg = pi.packageName
+                      if (pkg == ctx.packageName) continue
+                      val isSystem = (ai.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                      val known = CHEAT.containsKey(pkg) || ROOT.containsKey(pkg) || VIRTUAL.containsKey(pkg)
+                      if (isSystem && !known) continue
+                      total++
+
+                      val name = pm.getApplicationLabel(ai).toString()
+                      val inst = installer(pm, pkg)
+                      val sideloaded = inst == null || inst !in STORES
+
+                      GAMES[pkg]?.let { g ->
+                          device += Finding(
+                              if (sideloaded) 2 else 0,
+                              "Игра найдена: $g",
+                              "Источник установки: ${inst ?: "неизвестен (APK)"}" +
+                                  if (sideloaded) ". Возможна модифицированная версия, проверьте." else ""
+                          )
+                      }
+
+                      var score = 0
+                      val reasons = ArrayList<String>()
+                      CHEAT[pkg]?.let { score += 10; reasons += "Известная программа для читов: $it" }
+                      ROOT[pkg]?.let { score += 6; reasons += "Root/Xposed: $it" }
+                      VIRTUAL[pkg]?.let { score += 6; reasons += "Виртуальная среда (клонирование приложений): $it" }
+                      if (!known) {
+                          val s = "$name $pkg"
+                          val m = KEYWORDS.firstNotNullOfOrNull { it.find(s) }
+                          if (m != null) { score += 4; reasons += "Слово «${m.value}» в названии" }
+                      }
+                      if (a11y.contains(pkg)) {
+                          score += 4; reasons += "Включена служба спецвозможностей (автокликеры, боты)"
+                      }
+                      if (hasOverlay(ops, pi.requestedPermissions, ai.uid, pkg)) {
+                          score += 3; reasons += "Может рисовать поверх других окон (оверлей, меню читов)"
+                      }
+                      if (!isSystem && pm.getLaunchIntentForPackage(pkg) == null) {
+                          score += 2; reasons += "Нет значка запуска (скрытое приложение)"
+                      }
+                      if (sideloaded) { score += 1; reasons += "Установлено не из магазина (APK)" }
+                      if (now - pi.firstInstallTime < 48 * H) { score += 1; reasons += "Установлено менее 48 ч назад" }
+
+                      if (score > 0) apps += AppFinding(name, pkg, score, reasons)
+                  }
+
+                  val removed = ArrayList<RemovedItem>()
+                  val helper = Db(ctx)
+                  helper.readableDatabase.rawQuery(
+                      "SELECT name, pkg, removed_at FROM apps WHERE removed_at > ? ORDER BY removed_at DESC",
+                      arrayOf((now - 72 * H).toString())
+                  ).use { c ->
+                      while (c.moveToNext()) {
+                          val n = c.getString(0) ?: ""
+                          val p = c.getString(1)
+                          removed += RemovedItem(n, p, c.getLong(2), matchReason(n, p))
+                      }
+                  }
+                  helper.close()
+
+                  return ScanResult(device.sortedByDescending { it.level }, apps, removed, total)
+              }
+
+              // ---------- проверки устройства ----------
+
+              private fun deviceChecks(ctx: Context): List<Finding> {
+                  val out = ArrayList<Finding>()
+                  val cr = ctx.contentResolver
+
+                  val suPaths = listOf(
+                      "/system/bin/su", "/system/xbin/su", "/sbin/su", "/system/su", "/su/bin/su",
+                      "/data/local/xbin/su", "/data/local/bin/su", "/vendor/bin/su", "/debug_ramdisk/su"
+                  )
+                  val suFile = suPaths.firstOrNull { File(it).exists() }
+                  val suCmd = try {
+                      Runtime.getRuntime().exec(arrayOf("/system/bin/sh", "-c", "command -v su"))
+                          .inputStream.bufferedReader().readText().trim()
+                  } catch (e: Exception) { "" }
+                  if (suFile != null || suCmd.isNotEmpty()) {
+                      out += Finding(3, "Root-доступ", "Найден su: ${suFile ?: suCmd}")
+                  }
+
+                  val bad = try {
+                      File("/proc/self/maps").readLines().flatMap { l ->
+                          listOf("frida", "xposed", "lsposed", "substrate", "riru", "zygisk")
+                              .filter { l.contains(it, ignoreCase = true) }
+                      }.distinct()
+                  } catch (e: Exception) { emptyList() }
+                  if (bad.isNotEmpty()) {
+                      out += Finding(3, "Следы инъекции в процессе", "Найдено в памяти: ${bad.joinToString()}")
+                  }
+                  try {
+                      Class.forName("de.robv.android.xposed.XposedBridge")
+                      out += Finding(3, "Xposed активен", "Класс XposedBridge доступен")
+                  } catch (e: Throwable) { }
+
+                  if (isEmulator()) out += Finding(2, "Эмулятор", "${Build.MANUFACTURER} ${Build.MODEL}")
+                  if (Debug.isDebuggerConnected()) out += Finding(2, "Подключён отладчик")
+                  if (prop("ro.debuggable") == "1") out += Finding(2, "Прошивка в режиме отладки (ro.debuggable=1)")
+                  if (Build.TAGS?.contains("test-keys") == true) out += Finding(1, "Кастомная прошивка (test-keys)")
+                  if (prop("ro.boot.verifiedbootstate") == "orange") out += Finding(1, "Загрузчик разблокирован")
+
+                  if (Settings.Global.getInt(cr, "development_settings_enabled", 0) == 1)
+                      out += Finding(1, "Включены «Параметры разработчика»")
+                  if (Settings.Global.getInt(cr, Settings.Global.ADB_ENABLED, 0) == 1)
+                      out += Finding(1, "Включена отладка по USB")
+                  if (Settings.Global.getInt(cr, "adb_wifi_enabled", 0) == 1)
+                      out += Finding(2, "Включена отладка по Wi-Fi")
+
+                  try {
+                      val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+                      val caps = cm.getNetworkCapabilities(cm.activeNetwork)
+                      if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true)
+                          out += Finding(1, "Активно VPN-подключение")
+                  } catch (e: Exception) { }
+
+                  return out
+              }
+
+              private fun isEmulator(): Boolean {
+                  val f = Build.FINGERPRINT.lowercase()
+                  val m = Build.MODEL.lowercase()
+                  val h = Build.HARDWARE.lowercase()
+                  val p = Build.PRODUCT.lowercase()
+                  return f.startsWith("generic") || f.contains("emulator") || m.contains("emulator") ||
+                      m.contains("android sdk built for") || Build.MANUFACTURER.equals("Genymotion", true) ||
+                      h.contains("goldfish") || h.contains("ranchu") || h.contains("vbox") ||
+                      p.contains("sdk_gphone") || p.contains("vbox") || p.contains("bluestacks") ||
+                      Build.BRAND.lowercase().startsWith("generic")
+              }
+
+              private fun prop(k: String): String = try {
+                  Runtime.getRuntime().exec(arrayOf("getprop", k)).inputStream.bufferedReader().readText().trim()
+              } catch (e: Exception) { "" }
+
+              private fun enabledA11y(ctx: Context): Set<String> {
+                  val s = Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+                      ?: return emptySet()
+                  return s.split(':').mapNotNull { ComponentName.unflattenFromString(it)?.packageName }.toSet()
+              }
+
+              @Suppress("DEPRECATION")
+              private fun hasOverlay(ops: AppOpsManager, perms: Array<String>?, uid: Int, pkg: String): Boolean {
+                  if (perms?.contains("android.permission.SYSTEM_ALERT_WINDOW") != true) return false
+                  return try {
+                      ops.checkOpNoThrow("android:system_alert_window", uid, pkg) == AppOpsManager.MODE_ALLOWED
+                  } catch (e: Exception) { false }
+              }
+
+              @Suppress("DEPRECATION")
+              private fun installer(pm: PackageManager, pkg: String): String? = try {
+                  if (Build.VERSION.SDK_INT >= 30) pm.getInstallSourceInfo(pkg).installingPackageName
+                  else pm.getInstallerPackageName(pkg)
+              } catch (e: Exception) { null }
+
+              // ---------- вердикт и отчёт ----------
+
+              fun verdict(r: ScanResult): String {
+                  val maxDev = r.device.maxOfOrNull { it.level } ?: 0
+                  val maxApp = r.apps.maxOfOrNull { it.score } ?: 0
+                  val removedBad = r.removedRecent.any { it.reason != null }
+                  return when {
+                      maxDev >= 3 || maxApp >= 8 -> "ПОДОЗРЕНИЕ"
+                      maxDev == 2 || maxApp >= 4 || removedBad -> "ВНИМАНИЕ"
+                      else -> "ЯВНЫХ ПРИЗНАКОВ НЕТ"
+                  }
+              }
+
+              private fun icon(level: Int) = when {
+                  level >= 3 -> "🔴"
+                  level == 2 -> "🟠"
+                  level == 1 -> "🟡"
+                  else -> "⚪"
+              }
+
+              private fun appIcon(score: Int) = when {
+                  score >= 8 -> "🔴"
+                  score >= 4 -> "🟠"
+                  else -> "🟡"
+              }
+
+              fun items(r: ScanResult): List<String> {
+                  val f = SimpleDateFormat("dd.MM HH:mm", Locale.getDefault())
+                  val out = ArrayList<String>()
+
+                  out += "— УСТРОЙСТВО —"
+                  if (r.device.isEmpty()) out += "Нарушений на уровне устройства не найдено"
+                  for (d in r.device) {
+                      out += icon(d.level) + " " + d.title + (if (d.details.isNotEmpty()) "\n" + d.details else "")
+                  }
+
+                  val sus = r.apps.filter { it.score >= 3 }.sortedByDescending { it.score }
+                  out += "— ПРИЛОЖЕНИЯ (проверено ${r.totalApps}) —"
+                  if (sus.isEmpty()) out += "Подозрительных приложений не найдено"
+                  for (a in sus) {
+                      out += appIcon(a.score) + " " + a.name + "\n" + a.pkg + "\n" +
+                          a.reasons.joinToString("\n") { "• $it" }
+                  }
+
+                  out += "— УДАЛЕНО ЗА 72 ЧАСА —"
+                  if (r.removedRecent.isEmpty()) {
+                      out += "Нет. Журнал ведётся только с момента установки этой программы."
+                  }
+                  for (x in r.removedRecent) {
+                      out += (if (x.reason != null) "⚠ " else "") + x.name + " (" + x.pkg + ")\n" +
+                          "Удалено: " + f.format(Date(x.removedAt)) +
+                          (if (x.reason != null) "\nПричина внимания: " + x.reason else "")
+                  }
+
+                  out += "Это автоматическая эвристика, а не доказательство. Решение принимает судья."
+                  return out
+              }
+
+              fun report(ctx: Context, nick: String, verdict: String, items: List<String>): String {
+                  val now = SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault()).format(Date())
+                  val sb = StringBuilder()
+                  sb.append("ОТЧЁТ ПРОВЕРКИ НА ЧИТЫ\n")
+                  sb.append("Игрок: ").append(if (nick.isEmpty()) "не указан" else nick).append('\n')
+                  sb.append("Дата: $now\n")
+                  sb.append("Устройство: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})\n")
+                  sb.append("ID устройства: ${deviceId(ctx)}\n")
+                  sb.append("ВЕРДИКТ: $verdict\n\n")
+                  sb.append(items.joinToString("\n\n"))
+                  return sb.toString()
+              }
+
+              @Suppress("HardwareIds")
+              private fun deviceId(ctx: Context): String {
+                  val id = Settings.Secure.getString(ctx.contentResolver, Settings.Secure.ANDROID_ID) ?: "unknown"
+                  val h = MessageDigest.getInstance("SHA-256").digest(id.toByteArray())
+                  return h.take(5).joinToString("") { "%02x".format(it) }
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/example/appjournal/MainActivity.kt <<'EOF'
+          package com.example.appjournal
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.graphics.Typeface
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.view.View
+          import android.widget.ArrayAdapter
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ListView
+          import android.widget.TextView
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+
+          class MainActivity : Activity() {
+
+              private lateinit var list: ListView
+              private lateinit var info: TextView
+              private lateinit var checkPanel: LinearLayout
+              private lateinit var nick: EditText
+              private lateinit var btnScan: Button
+
+              private var tab = 0 // 0 проверка, 1 установленные, 2 удалённые
+              private var lastItems: List<String> = emptyList()
+              private var lastVerdict = ""
+              private var lastReport: String? = null
+              private val fmt = SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault())
+
+              private fun btn(label: String) = Button(this).apply {
+                  text = label; textSize = 12f; isAllCaps = false
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val pad = (16 * resources.displayMetrics.density).toInt()
+                  val w = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(pad, pad * 2, pad, pad)
+                  }
+                  val title = TextView(this).apply {
+                      text = "Проверка на читы"
+                      textSize = 22f
+                      setTypeface(null, Typeface.BOLD)
+                  }
+
+                  val tabs = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      gravity = Gravity.CENTER
+                  }
+                  val t0 = btn("Проверка")
+                  val t1 = btn("Установленные")
+                  val t2 = btn("Удалённые")
+                  tabs.addView(t0, w); tabs.addView(t1, w); tabs.addView(t2, w)
+
+                  checkPanel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  nick = EditText(this).apply { hint = "Ник игрока"; isSingleLine = true }
+                  val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  btnScan = btn("Запустить проверку")
+                  val btnShare = btn("Отправить отчёт")
+                  row.addView(btnScan, w); row.addView(btnShare, w)
+                  checkPanel.addView(nick); checkPanel.addView(row)
+
+                  info = TextView(this).apply { setPadding(0, pad / 2, 0, pad / 2) }
+                  list = ListView(this)
+
+                  root.addView(title); root.addView(tabs); root.addView(checkPanel)
+                  root.addView(info); root.addView(list)
+                  setContentView(root)
+
+                  t0.setOnClickListener { tab = 0; render() }
+                  t1.setOnClickListener { tab = 1; render() }
+                  t2.setOnClickListener { tab = 2; render() }
+
+                  btnScan.setOnClickListener {
+                      btnScan.isEnabled = false
+                      info.text = "Проверяю…"
+                      val who = nick.text.toString().trim()
+                      Thread {
+                          try {
+                              Sync.run(applicationContext)
+                              val r = Scanner.scan(applicationContext)
+                              val items = Scanner.items(r)
+                              val verdict = Scanner.verdict(r)
+                              val report = Scanner.report(applicationContext, who, verdict, items)
+                              runOnUiThread {
+                                  lastItems = items; lastVerdict = verdict; lastReport = report
+                                  btnScan.isEnabled = true; render()
+                              }
+                          } catch (e: Exception) {
+                              runOnUiThread {
+                                  btnScan.isEnabled = true
+                                  info.text = "Ошибка проверки: ${e.message}"
+                              }
+                          }
+                      }.start()
+                  }
+
+                  btnShare.setOnClickListener {
+                      val rep = lastReport
+                      if (rep == null) {
+                          info.text = "Сначала запустите проверку."
+                      } else {
+                          val i = Intent(Intent.ACTION_SEND).apply {
+                              type = "text/plain"
+                              putExtra(Intent.EXTRA_TEXT, rep)
+                          }
+                          startActivity(Intent.createChooser(i, "Отправить отчёт"))
+                      }
+                  }
+
+                  Sync.schedule(this)
+                  render()
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  Thread {
+                      Sync.run(applicationContext)
+                      runOnUiThread { if (tab != 0) render() }
+                  }.start()
+              }
+
+              private fun render() {
+                  checkPanel.visibility = if (tab == 0) View.VISIBLE else View.GONE
+                  if (tab == 0) {
+                      info.text = if (lastReport == null)
+                          "Введите ник игрока и нажмите «Запустить проверку»."
+                      else "Вердикт: $lastVerdict"
+                      list.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, lastItems)
+                  } else {
+                      showJournal(tab == 2)
+                  }
+              }
+
+              private fun showJournal(removed: Boolean) {
+                  val helper = Db(this)
+                  val db = helper.readableDatabase
+                  val sql = if (removed) {
+                      "SELECT name, pkg, installed_at, removed_at FROM apps " +
+                          "WHERE removed_at != 0 ORDER BY removed_at DESC"
+                  } else {
+                      "SELECT name, pkg, installed_at, removed_at FROM apps " +
+                          "WHERE removed_at = 0 ORDER BY installed_at DESC"
+                  }
+                  val items = ArrayList<String>()
+                  db.rawQuery(sql, null).use { c ->
+                      while (c.moveToNext()) {
+                          val name = c.getString(0) ?: ""
+                          val pkg = c.getString(1)
+                          val sb = StringBuilder()
+                          if (removed && Scanner.matchReason(name, pkg) != null) sb.append("⚠ ")
+                          sb.append(name).append('\n').append(pkg)
+                          sb.append("\nУстановлено: ").append(fmt.format(Date(c.getLong(2))))
+                          if (removed) sb.append("\nУдалено: ").append(fmt.format(Date(c.getLong(3))))
+                          items.add(sb.toString())
+                      }
+                  }
+                  helper.close()
+
+                  info.text = if (removed) {
+                      if (items.isEmpty())
+                          "Пока пусто. Удаления фиксируются только с момента первого запуска программы."
+                      else "Удалено приложений: ${items.size}  (⚠ = подозрительное название)"
+                  } else {
+                      "Установлено приложений: ${items.size}"
+                  }
+                  list.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, items)
+              }
+          }
+          EOF
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-debug
+          path: app/build/outputs/apk/debug/app-debug.apk
