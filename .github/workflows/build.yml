@@ -12,7 +12,8 @@ jobs:
           set -e
           mkdir -p app
           mkdir -p app/src/main
-          mkdir -p app/src/main/java/com/example/appjournal
+          mkdir -p app/src/main/java/com/cfrankingvac
+          mkdir -p app/src/main/res/drawable
           cat > settings.gradle.kts <<'EOF'
           pluginManagement {
               repositories {
@@ -28,7 +29,7 @@ jobs:
                   mavenCentral()
               }
           }
-          rootProject.name = "AppJournal"
+          rootProject.name = "CfrankingVac"
           include(":app")
           EOF
           cat > build.gradle.kts <<'EOF'
@@ -48,11 +49,11 @@ jobs:
           }
 
           android {
-              namespace = "com.example.appjournal"
+              namespace = "com.cfrankingvac"
               compileSdk = 34
 
               defaultConfig {
-                  applicationId = "com.example.appjournal"
+                  applicationId = "com.cfrankingvac"
                   minSdk = 24
                   targetSdk = 34
                   versionCode = 1
@@ -78,9 +79,9 @@ jobs:
 
               <application
                   android:allowBackup="true"
-                  android:icon="@android:drawable/sym_def_app_icon"
-                  android:label="Проверка на читы"
-                  android:theme="@android:style/Theme.DeviceDefault.Light">
+                  android:icon="@drawable/ic_launcher"
+                  android:label="CfrankingVac"
+                  android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
 
                   <activity
                       android:name=".MainActivity"
@@ -108,8 +109,26 @@ jobs:
               </application>
           </manifest>
           EOF
-          cat > app/src/main/java/com/example/appjournal/Db.kt <<'EOF'
-          package com.example.appjournal
+          cat > app/src/main/res/drawable/ic_launcher.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:fillColor="#7C6CF0"
+                  android:pathData="M24,0 H84 A24,24 0 0 1 108,24 V84 A24,24 0 0 1 84,108 H24 A24,24 0 0 1 0,84 V24 A24,24 0 0 1 24,0 Z" />
+              <path
+                  android:fillColor="#FFFFFF"
+                  android:pathData="M54,22 L82,32 L82,54 C82,70 70,82 54,88 C38,82 26,70 26,54 L26,32 Z" />
+              <path
+                  android:fillColor="#7C6CF0"
+                  android:pathData="M46,52 L52,58 L64,44 L68,48 L52,66 L42,56 Z" />
+          </vector>
+          EOF
+          cat > app/src/main/java/com/cfrankingvac/Db.kt <<'EOF'
+          package com.cfrankingvac
 
           import android.content.Context
           import android.database.sqlite.SQLiteDatabase
@@ -128,8 +147,8 @@ jobs:
               override fun onUpgrade(db: SQLiteDatabase, o: Int, n: Int) {}
           }
           EOF
-          cat > app/src/main/java/com/example/appjournal/Sync.kt <<'EOF'
-          package com.example.appjournal
+          cat > app/src/main/java/com/cfrankingvac/Sync.kt <<'EOF'
+          package com.cfrankingvac
 
           import android.app.job.JobInfo
           import android.app.job.JobScheduler
@@ -207,8 +226,8 @@ jobs:
               }
           }
           EOF
-          cat > app/src/main/java/com/example/appjournal/SyncJob.kt <<'EOF'
-          package com.example.appjournal
+          cat > app/src/main/java/com/cfrankingvac/SyncJob.kt <<'EOF'
+          package com.cfrankingvac
 
           import android.app.job.JobParameters
           import android.app.job.JobService
@@ -228,8 +247,8 @@ jobs:
               override fun onStopJob(params: JobParameters): Boolean = true
           }
           EOF
-          cat > app/src/main/java/com/example/appjournal/PackageReceiver.kt <<'EOF'
-          package com.example.appjournal
+          cat > app/src/main/java/com/cfrankingvac/PackageReceiver.kt <<'EOF'
+          package com.cfrankingvac
 
           import android.content.BroadcastReceiver
           import android.content.Context
@@ -249,8 +268,8 @@ jobs:
               }
           }
           EOF
-          cat > app/src/main/java/com/example/appjournal/Scanner.kt <<'EOF'
-          package com.example.appjournal
+          cat > app/src/main/java/com/cfrankingvac/Scanner.kt <<'EOF'
+          package com.cfrankingvac
 
           import android.app.AppOpsManager
           import android.content.ComponentName
@@ -278,6 +297,9 @@ jobs:
               val removedRecent: List<RemovedItem>,
               val totalApps: Int
           )
+
+          class Card(val level: Int, val title: String, val body: String = "")
+          class Section(val title: String, val cards: List<Card>)
 
           object Scanner {
 
@@ -515,60 +537,63 @@ jobs:
               }
 
               private fun icon(level: Int) = when {
-                  level >= 3 -> "🔴"
-                  level == 2 -> "🟠"
-                  level == 1 -> "🟡"
-                  else -> "⚪"
+                  level >= 3 -> "[ВЫСОКИЙ]"
+                  level == 2 -> "[СРЕДНИЙ]"
+                  level == 1 -> "[НИЗКИЙ]"
+                  level == 0 -> "[ИНФО]"
+                  else -> "[ОК]"
               }
 
-              private fun appIcon(score: Int) = when {
-                  score >= 8 -> "🔴"
-                  score >= 4 -> "🟠"
-                  else -> "🟡"
-              }
-
-              fun items(r: ScanResult): List<String> {
+              fun sections(r: ScanResult): List<Section> {
                   val f = SimpleDateFormat("dd.MM HH:mm", Locale.getDefault())
-                  val out = ArrayList<String>()
 
-                  out += "— УСТРОЙСТВО —"
-                  if (r.device.isEmpty()) out += "Нарушений на уровне устройства не найдено"
-                  for (d in r.device) {
-                      out += icon(d.level) + " " + d.title + (if (d.details.isNotEmpty()) "\n" + d.details else "")
-                  }
+                  val dev = ArrayList<Card>()
+                  if (r.device.isEmpty()) dev += Card(-1, "Нарушений на уровне устройства не найдено")
+                  for (d in r.device) dev += Card(d.level, d.title, d.details)
 
                   val sus = r.apps.filter { it.score >= 3 }.sortedByDescending { it.score }
-                  out += "— ПРИЛОЖЕНИЯ (проверено ${r.totalApps}) —"
-                  if (sus.isEmpty()) out += "Подозрительных приложений не найдено"
+                  val ap = ArrayList<Card>()
+                  if (sus.isEmpty()) ap += Card(-1, "Подозрительных приложений не найдено")
                   for (a in sus) {
-                      out += appIcon(a.score) + " " + a.name + "\n" + a.pkg + "\n" +
-                          a.reasons.joinToString("\n") { "• $it" }
+                      val lvl = if (a.score >= 8) 3 else if (a.score >= 4) 2 else 1
+                      ap += Card(lvl, a.name, a.pkg + "\n" + a.reasons.joinToString("\n") { "• $it" })
                   }
 
-                  out += "— УДАЛЕНО ЗА 72 ЧАСА —"
+                  val rem = ArrayList<Card>()
                   if (r.removedRecent.isEmpty()) {
-                      out += "Нет. Журнал ведётся только с момента установки этой программы."
+                      rem += Card(0, "Удалённых приложений нет", "Журнал ведётся только с момента установки программы.")
                   }
                   for (x in r.removedRecent) {
-                      out += (if (x.reason != null) "⚠ " else "") + x.name + " (" + x.pkg + ")\n" +
-                          "Удалено: " + f.format(Date(x.removedAt)) +
-                          (if (x.reason != null) "\nПричина внимания: " + x.reason else "")
+                      rem += Card(
+                          if (x.reason != null) 2 else 0, x.name,
+                          x.pkg + "\nУдалено: " + f.format(Date(x.removedAt)) +
+                              (if (x.reason != null) "\nПричина внимания: " + x.reason else "")
+                      )
                   }
-
-                  out += "Это автоматическая эвристика, а не доказательство. Решение принимает судья."
-                  return out
+                  return listOf(
+                      Section("УСТРОЙСТВО", dev),
+                      Section("ПРИЛОЖЕНИЯ · проверено ${r.totalApps}", ap),
+                      Section("УДАЛЕНО ЗА 72 ЧАСА", rem)
+                  )
               }
 
-              fun report(ctx: Context, nick: String, verdict: String, items: List<String>): String {
+              fun report(ctx: Context, verdict: String, sections: List<Section>): String {
                   val now = SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault()).format(Date())
                   val sb = StringBuilder()
-                  sb.append("ОТЧЁТ ПРОВЕРКИ НА ЧИТЫ\n")
-                  sb.append("Игрок: ").append(if (nick.isEmpty()) "не указан" else nick).append('\n')
+                  sb.append("ОТЧЁТ CfrankingVac\n")
                   sb.append("Дата: $now\n")
                   sb.append("Устройство: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})\n")
                   sb.append("ID устройства: ${deviceId(ctx)}\n")
-                  sb.append("ВЕРДИКТ: $verdict\n\n")
-                  sb.append(items.joinToString("\n\n"))
+                  sb.append("ВЕРДИКТ: $verdict\n")
+                  for (sec in sections) {
+                      sb.append("\n— ${sec.title} —\n")
+                      for (c in sec.cards) {
+                          sb.append(icon(c.level)).append(' ').append(c.title).append('\n')
+                          if (c.body.isNotEmpty()) sb.append(c.body).append('\n')
+                          sb.append('\n')
+                      }
+                  }
+                  sb.append("Это автоматическая эвристика, а не доказательство. Решение принимает судья.")
                   return sb.toString()
               }
 
@@ -580,122 +605,135 @@ jobs:
               }
           }
           EOF
-          cat > app/src/main/java/com/example/appjournal/MainActivity.kt <<'EOF'
-          package com.example.appjournal
+          cat > app/src/main/java/com/cfrankingvac/MainActivity.kt <<'EOF'
+          package com.cfrankingvac
 
           import android.app.Activity
           import android.content.Intent
+          import android.graphics.Color
           import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
           import android.os.Bundle
           import android.view.Gravity
           import android.view.View
-          import android.widget.ArrayAdapter
+          import android.view.ViewGroup
           import android.widget.Button
-          import android.widget.EditText
           import android.widget.LinearLayout
-          import android.widget.ListView
+          import android.widget.ScrollView
           import android.widget.TextView
+          import android.widget.Toast
           import java.text.SimpleDateFormat
           import java.util.Date
           import java.util.Locale
 
+          private class Hero(val color: Int, val title: String, val sub: String)
+
           class MainActivity : Activity() {
 
-              private lateinit var list: ListView
-              private lateinit var info: TextView
-              private lateinit var checkPanel: LinearLayout
-              private lateinit var nick: EditText
-              private lateinit var btnScan: Button
+              private val BG = 0xFF0E1015.toInt()
+              private val NAV = 0xFF14161C.toInt()
+              private val CARD = 0xFF181B22.toInt()
+              private val TEXT = 0xFFECEFF4.toInt()
+              private val MUTED = 0xFF8B93A1.toInt()
+              private val ACCENT = 0xFF7C6CF0.toInt()
+              private val ACCENT_L = 0xFFB4A9FF.toInt()
+              private val RED = 0xFFFF5C5C.toInt()
+              private val ORANGE = 0xFFFFA24C.toInt()
+              private val YELLOW = 0xFFF5D547.toInt()
+              private val GREEN = 0xFF3DDC84.toInt()
+              private val GRAY = 0xFF5B6270.toInt()
+
+              private lateinit var content: LinearLayout
+              private lateinit var scroll: ScrollView
+              private lateinit var tabViews: List<TextView>
 
               private var tab = 0 // 0 проверка, 1 установленные, 2 удалённые
-              private var lastItems: List<String> = emptyList()
+              private var scanning = false
+              private var lastSections: List<Section> = emptyList()
               private var lastVerdict = ""
               private var lastReport: String? = null
               private val fmt = SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.getDefault())
 
-              private fun btn(label: String) = Button(this).apply {
-                  text = label; textSize = 12f; isAllCaps = false
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun shape(fill: Int, r: Int, stroke: Int = 0, sw: Int = 0) = GradientDrawable().apply {
+                  setColor(fill)
+                  cornerRadius = dp(r).toFloat()
+                  if (sw > 0) setStroke(dp(sw), stroke)
+              }
+
+              private fun lp(top: Int = 0, bottom: Int = 0, h: Int = ViewGroup.LayoutParams.WRAP_CONTENT) =
+                  LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, h).apply {
+                      topMargin = dp(top); bottomMargin = dp(bottom)
+                  }
+
+              private fun levelColor(level: Int) = when {
+                  level >= 3 -> RED
+                  level == 2 -> ORANGE
+                  level == 1 -> YELLOW
+                  level == 0 -> GRAY
+                  else -> GREEN
               }
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
-                  val pad = (16 * resources.displayMetrics.density).toInt()
-                  val w = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                  window.statusBarColor = BG
+                  window.navigationBarColor = NAV
 
                   val root = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
-                      setPadding(pad, pad * 2, pad, pad)
+                      setBackgroundColor(BG)
                   }
-                  val title = TextView(this).apply {
-                      text = "Проверка на читы"
-                      textSize = 22f
+
+                  val header = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(20), dp(18), dp(20), dp(6))
+                  }
+                  header.addView(TextView(this).apply {
+                      text = "CfrankingVac"
+                      textSize = 26f
+                      setTextColor(TEXT)
                       setTypeface(null, Typeface.BOLD)
-                  }
+                  })
+                  header.addView(TextView(this).apply {
+                      text = "Проверка устройства на читы"
+                      textSize = 13f
+                      setTextColor(MUTED)
+                  })
 
-                  val tabs = LinearLayout(this).apply {
+                  scroll = ScrollView(this).apply { isVerticalScrollBarEnabled = false }
+                  content = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(16), dp(10), dp(16), dp(16))
+                  }
+                  scroll.addView(content)
+
+                  val bar = LinearLayout(this).apply {
                       orientation = LinearLayout.HORIZONTAL
-                      gravity = Gravity.CENTER
+                      setBackgroundColor(NAV)
+                      setPadding(dp(8), dp(6), dp(8), dp(6))
                   }
-                  val t0 = btn("Проверка")
-                  val t1 = btn("Установленные")
-                  val t2 = btn("Удалённые")
-                  tabs.addView(t0, w); tabs.addView(t1, w); tabs.addView(t2, w)
-
-                  checkPanel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-                  nick = EditText(this).apply { hint = "Ник игрока"; isSingleLine = true }
-                  val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                  btnScan = btn("Запустить проверку")
-                  val btnShare = btn("Отправить отчёт")
-                  row.addView(btnScan, w); row.addView(btnShare, w)
-                  checkPanel.addView(nick); checkPanel.addView(row)
-
-                  info = TextView(this).apply { setPadding(0, pad / 2, 0, pad / 2) }
-                  list = ListView(this)
-
-                  root.addView(title); root.addView(tabs); root.addView(checkPanel)
-                  root.addView(info); root.addView(list)
-                  setContentView(root)
-
-                  t0.setOnClickListener { tab = 0; render() }
-                  t1.setOnClickListener { tab = 1; render() }
-                  t2.setOnClickListener { tab = 2; render() }
-
-                  btnScan.setOnClickListener {
-                      btnScan.isEnabled = false
-                      info.text = "Проверяю…"
-                      val who = nick.text.toString().trim()
-                      Thread {
-                          try {
-                              Sync.run(applicationContext)
-                              val r = Scanner.scan(applicationContext)
-                              val items = Scanner.items(r)
-                              val verdict = Scanner.verdict(r)
-                              val report = Scanner.report(applicationContext, who, verdict, items)
-                              runOnUiThread {
-                                  lastItems = items; lastVerdict = verdict; lastReport = report
-                                  btnScan.isEnabled = true; render()
-                              }
-                          } catch (e: Exception) {
-                              runOnUiThread {
-                                  btnScan.isEnabled = true
-                                  info.text = "Ошибка проверки: ${e.message}"
-                              }
-                          }
-                      }.start()
-                  }
-
-                  btnShare.setOnClickListener {
-                      val rep = lastReport
-                      if (rep == null) {
-                          info.text = "Сначала запустите проверку."
-                      } else {
-                          val i = Intent(Intent.ACTION_SEND).apply {
-                              type = "text/plain"
-                              putExtra(Intent.EXTRA_TEXT, rep)
-                          }
-                          startActivity(Intent.createChooser(i, "Отправить отчёт"))
+                  val labels = listOf("Проверка", "Установленные", "Удалённые")
+                  tabViews = labels.mapIndexed { i, l ->
+                      TextView(this).apply {
+                          text = l
+                          gravity = Gravity.CENTER
+                          textSize = 13f
+                          setTypeface(null, Typeface.BOLD)
+                          setPadding(0, dp(12), 0, dp(12))
+                          setOnClickListener { tab = i; render() }
                       }
                   }
+                  for (t in tabViews) {
+                      bar.addView(t, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                          setMargins(dp(3), 0, dp(3), 0)
+                      })
+                  }
+
+                  root.addView(header)
+                  root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+                  root.addView(bar)
+                  setContentView(root)
 
                   Sync.schedule(this)
                   render()
@@ -705,25 +743,145 @@ jobs:
                   super.onResume()
                   Thread {
                       Sync.run(applicationContext)
-                      runOnUiThread { if (tab != 0) render() }
+                      runOnUiThread { if (tab != 0 && !scanning) render() }
                   }.start()
               }
 
+              // ---------- отрисовка ----------
+
               private fun render() {
-                  checkPanel.visibility = if (tab == 0) View.VISIBLE else View.GONE
-                  if (tab == 0) {
-                      info.text = if (lastReport == null)
-                          "Введите ник игрока и нажмите «Запустить проверку»."
-                      else "Вердикт: $lastVerdict"
-                      list.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, lastItems)
-                  } else {
-                      showJournal(tab == 2)
+                  for ((i, t) in tabViews.withIndex()) {
+                      if (i == tab) {
+                          t.setTextColor(ACCENT_L)
+                          t.background = shape(0x337C6CF0, 14)
+                      } else {
+                          t.setTextColor(MUTED)
+                          t.background = null
+                      }
+                  }
+                  content.removeAllViews()
+                  if (tab == 0) renderCheck() else renderJournal(tab == 2)
+                  scroll.scrollTo(0, 0)
+              }
+
+              private fun sectionHeader(text: String) {
+                  content.addView(TextView(this).apply {
+                      this.text = text
+                      textSize = 11f
+                      letterSpacing = 0.1f
+                      setTextColor(MUTED)
+                      setTypeface(null, Typeface.BOLD)
+                      setPadding(dp(4), dp(16), 0, dp(8))
+                  })
+              }
+
+              private fun card(color: Int, title: String, body: String) {
+                  val row = LinearLayout(this).apply {
+                      orientation = LinearLayout.HORIZONTAL
+                      background = shape(CARD, 14)
+                      setPadding(dp(14), dp(12), dp(14), dp(12))
+                  }
+                  val dot = View(this).apply {
+                      background = GradientDrawable().apply {
+                          shape = GradientDrawable.OVAL
+                          setColor(color)
+                      }
+                  }
+                  row.addView(dot, LinearLayout.LayoutParams(dp(10), dp(10)).apply {
+                      topMargin = dp(5); rightMargin = dp(12)
+                  })
+                  val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  col.addView(TextView(this).apply {
+                      text = title
+                      textSize = 15f
+                      setTextColor(TEXT)
+                      setTypeface(null, Typeface.BOLD)
+                  })
+                  if (body.isNotEmpty()) {
+                      col.addView(TextView(this).apply {
+                          text = body
+                          textSize = 12.5f
+                          setTextColor(MUTED)
+                          setPadding(0, dp(3), 0, 0)
+                      })
+                  }
+                  row.addView(col, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                  content.addView(row, lp(bottom = 8))
+              }
+
+              private fun renderCheck() {
+                  val hero = when {
+                      scanning -> Hero(ACCENT_L, "Идёт проверка…", "Подождите несколько секунд")
+                      lastReport == null -> Hero(ACCENT_L, "Готов к проверке", "Нажмите кнопку ниже, чтобы проверить это устройство")
+                      lastVerdict == "ПОДОЗРЕНИЕ" -> Hero(RED, "Подозрение", "Найдены сильные признаки читов или вмешательства")
+                      lastVerdict == "ВНИМАНИЕ" -> Hero(ORANGE, "Требует внимания", "Есть признаки, которые стоит проверить вручную")
+                      else -> Hero(GREEN, "Явных признаков нет", "Нарушений не обнаружено")
+                  }
+                  val border = Color.argb(0x66, Color.red(hero.color), Color.green(hero.color), Color.blue(hero.color))
+                  val box = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      gravity = Gravity.CENTER_HORIZONTAL
+                      background = shape(CARD, 20, border, 1)
+                      setPadding(dp(20), dp(24), dp(20), dp(24))
+                  }
+                  box.addView(TextView(this).apply {
+                      text = hero.title
+                      textSize = 22f
+                      setTextColor(hero.color)
+                      setTypeface(null, Typeface.BOLD)
+                      gravity = Gravity.CENTER
+                      setPadding(0, 0, 0, dp(4))
+                  })
+                  box.addView(TextView(this).apply {
+                      text = hero.sub
+                      textSize = 13f
+                      setTextColor(MUTED)
+                      gravity = Gravity.CENTER
+                  })
+                  content.addView(box, lp(top = 6))
+
+                  val scanBtn = Button(this).apply {
+                      text = if (scanning) "Проверяю…" else "Запустить проверку"
+                      isAllCaps = false
+                      textSize = 16f
+                      setTextColor(Color.WHITE)
+                      setTypeface(null, Typeface.BOLD)
+                      background = shape(ACCENT, 14)
+                      stateListAnimator = null
+                      isEnabled = !scanning
+                      alpha = if (scanning) 0.5f else 1f
+                      setOnClickListener { startScan() }
+                  }
+                  content.addView(scanBtn, lp(top = 14, h = dp(52)))
+
+                  val shareBtn = Button(this).apply {
+                      text = "Отправить отчёт"
+                      isAllCaps = false
+                      textSize = 15f
+                      setTextColor(ACCENT_L)
+                      background = shape(Color.TRANSPARENT, 14, ACCENT, 1)
+                      stateListAnimator = null
+                      setOnClickListener { shareReport() }
+                  }
+                  content.addView(shareBtn, lp(top = 8, h = dp(48)))
+
+                  if (!scanning && lastReport != null) {
+                      for (s in lastSections) {
+                          sectionHeader(s.title)
+                          for (c in s.cards) card(levelColor(c.level), c.title, c.body)
+                      }
+                      content.addView(TextView(this).apply {
+                          text = "Это автоматическая эвристика, а не доказательство. Решение принимает судья."
+                          textSize = 11f
+                          setTextColor(MUTED)
+                          gravity = Gravity.CENTER
+                          setPadding(dp(8), dp(14), dp(8), 0)
+                      })
                   }
               }
 
-              private fun showJournal(removed: Boolean) {
+              private fun renderJournal(removed: Boolean) {
                   val helper = Db(this)
-                  val db = helper.readableDatabase
                   val sql = if (removed) {
                       "SELECT name, pkg, installed_at, removed_at FROM apps " +
                           "WHERE removed_at != 0 ORDER BY removed_at DESC"
@@ -731,29 +889,65 @@ jobs:
                       "SELECT name, pkg, installed_at, removed_at FROM apps " +
                           "WHERE removed_at = 0 ORDER BY installed_at DESC"
                   }
-                  val items = ArrayList<String>()
-                  db.rawQuery(sql, null).use { c ->
+                  class Row(val name: String, val pkg: String, val inst: Long, val rem: Long)
+                  val rows = ArrayList<Row>()
+                  helper.readableDatabase.rawQuery(sql, null).use { c ->
                       while (c.moveToNext()) {
-                          val name = c.getString(0) ?: ""
-                          val pkg = c.getString(1)
-                          val sb = StringBuilder()
-                          if (removed && Scanner.matchReason(name, pkg) != null) sb.append("⚠ ")
-                          sb.append(name).append('\n').append(pkg)
-                          sb.append("\nУстановлено: ").append(fmt.format(Date(c.getLong(2))))
-                          if (removed) sb.append("\nУдалено: ").append(fmt.format(Date(c.getLong(3))))
-                          items.add(sb.toString())
+                          rows.add(Row(c.getString(0) ?: "", c.getString(1), c.getLong(2), c.getLong(3)))
                       }
                   }
                   helper.close()
 
-                  info.text = if (removed) {
-                      if (items.isEmpty())
-                          "Пока пусто. Удаления фиксируются только с момента первого запуска программы."
-                      else "Удалено приложений: ${items.size}  (⚠ = подозрительное название)"
-                  } else {
-                      "Установлено приложений: ${items.size}"
+                  sectionHeader((if (removed) "УДАЛЁННЫЕ · " else "УСТАНОВЛЕННЫЕ · ") + rows.size)
+                  if (rows.isEmpty()) {
+                      card(GRAY, "Пока пусто", "Удаления фиксируются только с момента первого запуска программы.")
                   }
-                  list.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, items)
+                  for (r in rows) {
+                      val flagged = removed && Scanner.matchReason(r.name, r.pkg) != null
+                      var body = r.pkg + "\nУстановлено: " + fmt.format(Date(r.inst))
+                      if (removed) body += "\nУдалено: " + fmt.format(Date(r.rem))
+                      if (flagged) body += "\nПодозрительное название"
+                      card(if (flagged) ORANGE else if (removed) GRAY else GREEN, r.name, body)
+                  }
+              }
+
+              // ---------- действия ----------
+
+              private fun startScan() {
+                  if (scanning) return
+                  scanning = true
+                  render()
+                  Thread {
+                      try {
+                          Sync.run(applicationContext)
+                          val r = Scanner.scan(applicationContext)
+                          val secs = Scanner.sections(r)
+                          val verdict = Scanner.verdict(r)
+                          val report = Scanner.report(applicationContext, verdict, secs)
+                          runOnUiThread {
+                              lastSections = secs; lastVerdict = verdict; lastReport = report
+                              scanning = false; render()
+                          }
+                      } catch (e: Exception) {
+                          runOnUiThread {
+                              scanning = false; render()
+                              Toast.makeText(this, "Ошибка проверки: ${e.message}", Toast.LENGTH_LONG).show()
+                          }
+                      }
+                  }.start()
+              }
+
+              private fun shareReport() {
+                  val rep = lastReport
+                  if (rep == null) {
+                      Toast.makeText(this, "Сначала запустите проверку", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+                  val i = Intent(Intent.ACTION_SEND).apply {
+                      type = "text/plain"
+                      putExtra(Intent.EXTRA_TEXT, rep)
+                  }
+                  startActivity(Intent.createChooser(i, "Отправить отчёт"))
               }
           }
           EOF
